@@ -1,0 +1,491 @@
+name: Jarvis APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Projekt erzeugen
+        run: |
+          mkdir -p app/src/main/res/drawable app/src/main/java/de/jarvis/app/
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'de.jarvis.app'
+            compileSdk 35
+            defaultConfig { applicationId 'de.jarvis.app'; minSdk 26; targetSdk 34; versionCode 4; versionName '4.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.CALL_PHONE"/>
+            <uses-permission android:name="android.permission.READ_CONTACTS"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES"/>
+            <uses-permission android:name="android.permission.READ_CALENDAR"/>
+            <uses-permission android:name="android.permission.WRITE_CALENDAR"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Jarvis" android:icon="@drawable/icon" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:screenOrientation="portrait">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone|location"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z"/>
+            <path android:strokeColor="#D4AF37" android:strokeWidth="5" android:pathData="M54,22a32,32 0,1 1,-0.1 0z"/>
+            <path android:fillColor="#F2D675" android:pathData="M54,40a14,14 0,1 1,-0.1 0z"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/drawable/stat.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="5" android:pathData="M54,22a32,32 0,1 1,-0.1 0z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M54,40a14,14 0,1 1,-0.1 0z"/>
+          </vector>
+          EOF
+          cat > app/src/main/java/de/jarvis/app/JarvisService.java <<'EOF'
+          package de.jarvis.app;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.database.Cursor;
+          import android.location.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.ContactsContract.CommonDataKinds.Phone;
+          import android.provider.CalendarContract;
+          import java.text.SimpleDateFormat;
+          import android.speech.*;
+          import android.speech.tts.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.*;
+
+          public class JarvisService extends Service {
+            interface Act { void run(Activity a) throws Exception; }
+            static JarvisService me; static Runnable onChange; static String log = "";
+            final Handler ui = new Handler(Looper.getMainLooper());
+            SpeechRecognizer ears; TextToSpeech voice; Act pending; String token, question;
+            boolean ready, listening, speaking, thinking; long followUp, listenStart, speakStart;
+            final JSONArray history = new JSONArray();
+            final Runnable loop = new Runnable() { public void run() { tick(); ui.postDelayed(this, 900); } };
+            PowerManager.WakeLock wake;
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("j", 0); }
+            static String now(String f) { return new SimpleDateFormat(f, Locale.GERMANY).format(new Date()); }
+            static JSONArray today(Context c) {
+              try { return new JSONArray(prefs(c).getString("today", "[]")); } catch (JSONException e) { return new JSONArray(); }
+            }
+            static void remember(Context c, String text, long id) {
+              try { prefs(c).edit().putString("today", today(c).put(new JSONObject().put("t", text).put("id", id)).toString()).apply(); } catch (JSONException e) {}
+            }
+            static String summary(Context c) {
+              StringBuilder b = new StringBuilder(); JSONArray a = today(c);
+              for (int i = 0; i < a.length(); i++) b.append("- ").append(a.optJSONObject(i).optString("t")).append("\n");
+              return b.toString();
+            }
+            static long addEvent(Context c, String title, long start, String info) throws Exception {
+              try (Cursor q = c.getContentResolver().query(CalendarContract.Calendars.CONTENT_URI, new String[]{"_id"}, "calendar_access_level>=500 AND visible=1", null, "isPrimary DESC")) {
+                if (q == null || !q.moveToFirst()) throw new Exception("Kein Kalender");
+                ContentValues v = new ContentValues();
+                v.put("calendar_id", q.getLong(0)); v.put("title", title); v.put("description", info);
+                v.put("dtstart", start); v.put("dtend", start + 3600000); v.put("eventTimezone", TimeZone.getDefault().getID());
+                return Long.parseLong(c.getContentResolver().insert(CalendarContract.Events.CONTENT_URI, v).getLastPathSegment());
+              }
+            }
+            static void review(Context c, boolean keep) throws Exception {
+              JSONArray a = today(c); StringBuilder notes = new StringBuilder();
+              for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i); long id = o.optLong("id");
+                if (keep && id == 0) notes.append(o.optString("t")).append("\n");
+                if (!keep && id > 0) c.getContentResolver().delete(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id), null, null);
+              }
+              if (notes.length() > 0) {
+                addEvent(c, "Jarvis Notizen", System.currentTimeMillis(), notes.toString());
+                prefs(c).edit().putString("memory", prefs(c).getString("memory", "") + notes).apply();
+              }
+              prefs(c).edit().remove("today").apply();
+              if (!keep && me != null) while (me.history.length() > 0) me.history.remove(0);
+            }
+            void tick() {
+              boolean always = prefs(this).getBoolean("always", false);
+              long time = System.currentTimeMillis();
+              if (listening && (time - listenStart > 20000 || (!always && !MainActivity.visible))) { ears.cancel(); listening = false; }
+              if (speaking && time - speakStart > 120000) speaking = false;
+              if (always && !wake.isHeld()) wake.acquire();
+              if (!always && wake.isHeld()) wake.release();
+              if (ready && !speaking && Calendar.getInstance().get(Calendar.HOUR_OF_DAY) >= 20 && today(this).length() > 0 && !now("yyyy-MM-dd").equals(prefs(this).getString("asked", ""))) {
+                prefs(this).edit().putString("asked", now("yyyy-MM-dd")).apply();
+                PendingIntent p = PendingIntent.getActivity(this, 5, new Intent(this, MainActivity.class).putExtra("review", true), PendingIntent.FLAG_IMMUTABLE);
+                getSystemService(NotificationManager.class).notify(3, new Notification.Builder(this, "ask").setSmallIcon(R.drawable.stat)
+                  .setContentTitle("Tagesrückblick").setContentText("Behalten oder löschen?").setContentIntent(p).setAutoCancel(true).build());
+                say("Boss, soll ich die Informationen von heute behalten oder löschen? Bitte tippen Sie auf die Mitteilung.");
+              } else listen();
+            }
+            static boolean dated(String t) { return t.matches("(?iu).*(termin|treffen|treffe|verabredet|\\d{1,2}(:\\d\\d)? uhr).*"); }
+            static String request(String system, JSONArray contents, boolean search) throws JSONException {
+              JSONObject o = new JSONObject().put("contents", contents).put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", system))));
+              if (search) o.put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
+              return o.toString();
+            }
+            static String gemini(String key, String body) throws Exception {
+              HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent").openConnection();
+              c.setConnectTimeout(15000); c.setReadTimeout(30000); c.setDoOutput(true);
+              c.setRequestProperty("Content-Type", "application/json"); c.setRequestProperty("x-goog-api-key", key);
+              c.getOutputStream().write(body.getBytes("UTF-8"));
+              if (c.getResponseCode() != 200) throw new Exception("Fehler " + c.getResponseCode());
+              Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A");
+              JSONArray parts = new JSONObject(s.next()).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+              StringBuilder b = new StringBuilder();
+              for (int i = 0; i < parts.length(); i++) if (!parts.getJSONObject(i).optBoolean("thought")) b.append(parts.getJSONObject(i).optString("text"));
+              return b.toString();
+            }
+            void appointment(String t, Runnable otherwise) {
+              String key = prefs(this).getString("key", ""), body;
+              try {
+                body = request("Jetzt ist " + now("EEEE yyyy-MM-dd HH:mm") + ". Nennt der Satz einen neuen künftigen Termin mit Uhrzeit, antworte nur mit JSON {\"title\":\"...\",\"start\":\"yyyy-MM-dd HH:mm\"}. Bei Fragen, Vergangenem oder Unklarheit: {}", new JSONArray().put(turn("user", t)), false);
+              } catch (JSONException e) { return; }
+              if (key.isEmpty()) { if (otherwise != null) otherwise.run(); return; }
+              new Thread(() -> {
+                try {
+                  String r = gemini(key, body);
+                  JSONObject o = new JSONObject(r.substring(r.indexOf('{'), r.lastIndexOf('}') + 1));
+                  String title = o.getString("title"), start = o.getString("start");
+                  long when = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.GERMANY).parse(start).getTime();
+                  if (when < System.currentTimeMillis()) throw new Exception("vergangen");
+                  ui.post(() -> {
+                    if (me != this) return;
+                    try { remember(this, title + " am " + start, addEvent(this, title, when, "Von Jarvis erkannt")); say("Im Kalender gespeichert: " + title + ", " + start); }
+                    catch (Exception e) { say("Der Termin ließ sich nicht speichern."); }
+                  });
+                } catch (Exception e) { if (otherwise != null) ui.post(() -> { if (me == this) otherwise.run(); }); }
+              }).start();
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+            @Override public void onCreate() {
+              me = this;
+              NotificationManager n = getSystemService(NotificationManager.class);
+              n.createNotificationChannel(new NotificationChannel("run", "Jarvis aktiv", NotificationManager.IMPORTANCE_LOW));
+              n.createNotificationChannel(new NotificationChannel("ask", "Bestätigungen", NotificationManager.IMPORTANCE_HIGH));
+              int type = 128; // Mikrofon
+              if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == 0) type |= 8;
+              Notification note = new Notification.Builder(this, "run").setSmallIcon(R.drawable.stat).setContentTitle("Jarvis hört zu")
+                .setContentIntent(open(1, null)).addAction(0, "Beenden", service(2, "quit")).build();
+              if (Build.VERSION.SDK_INT >= 30) startForeground(1, note, type); else startForeground(1, note);
+              voice = new TextToSpeech(this, s -> {
+                if (s != TextToSpeech.SUCCESS) return;
+                voice.setLanguage(Locale.GERMANY); voice.setPitch(0.85f);
+                voice.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                  public void onStart(String id) {}
+                  public void onDone(String id) { ui.post(() -> { speaking = false; followUp = System.currentTimeMillis() + 10000; }); }
+                  public void onError(String id) { ui.post(() -> speaking = false); }
+                });
+                ready = true;
+              });
+              if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                ears = SpeechRecognizer.createSpeechRecognizer(this);
+                ears.setRecognitionListener(new RecognitionListener() {
+                  public void onResults(Bundle b) {
+                    listening = false;
+                    ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (r == null || r.isEmpty()) return;
+                    String t = r.get(0);
+                    Matcher m = Pattern.compile("(?i)\\b(jarvis|dschar?vis|jervis)\\b[ ,]*").matcher(t);
+                    if (m.find()) handle(t.substring(m.end())); else if (System.currentTimeMillis() < followUp) handle(t);
+                    else if (prefs(JarvisService.this).getBoolean("always", false) && dated(t)) appointment(t, null);
+                  }
+                  public void onError(int e) { listening = false; }
+                  public void onReadyForSpeech(Bundle b) {} public void onBeginningOfSpeech() {} public void onRmsChanged(float v) {}
+                  public void onBufferReceived(byte[] b) {} public void onEndOfSpeech() {} public void onPartialResults(Bundle b) {}
+                  public void onEvent(int t, Bundle b) {}
+                });
+              }
+              wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen");
+              ui.post(loop);
+            }
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && "quit".equals(i.getAction())) stopSelf();
+              else if (i != null && "cancel".equals(i.getAction())) cancel();
+              else if (i != null && i.hasExtra("text")) { String t = i.getStringExtra("text"); ui.postDelayed(() -> handle(t), ready ? 0 : 1500); }
+              return START_NOT_STICKY;
+            }
+            @Override public void onDestroy() {
+              me = null; ui.removeCallbacksAndMessages(null);
+              if (ears != null) ears.destroy(); voice.shutdown(); if (wake.isHeld()) wake.release();
+              getSystemService(NotificationManager.class).cancel(2); changed();
+            }
+            PendingIntent open(int code, String tok) {
+              return PendingIntent.getActivity(this, code, new Intent(this, MainActivity.class).putExtra("token", tok), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            }
+            PendingIntent service(int code, String action) {
+              return PendingIntent.getService(this, code, new Intent(this, JarvisService.class).setAction(action), PendingIntent.FLAG_IMMUTABLE);
+            }
+            void changed() { if (onChange != null) onChange.run(); }
+            void listen() {
+              if (ears == null || listening || speaking || thinking || (!prefs(this).getBoolean("always", false) && !MainActivity.visible)) return;
+              listening = true; listenStart = System.currentTimeMillis();
+              ears.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "de-DE"));
+            }
+            void say(String t) {
+              log += "Jarvis: " + t + "\n\n"; if (log.length() > 6000) log = log.substring(log.length() - 6000); changed(); speakStart = System.currentTimeMillis();
+              if (ears != null) ears.cancel(); listening = false;
+              speaking = ready && voice.speak(t, TextToSpeech.QUEUE_FLUSH, null, "j") == TextToSpeech.SUCCESS;
+            }
+            void propose(String what, Act act) {
+              pending = act; question = what; String tok = token = UUID.randomUUID().toString();
+              Notification note = new Notification.Builder(this, "ask").setSmallIcon(R.drawable.stat).setContentTitle("Bestätigung nötig").setContentText(what)
+                .addAction(0, "Bestätigen", open(3, tok)).addAction(0, "Abbrechen", service(4, "cancel")).build();
+              getSystemService(NotificationManager.class).notify(2, note);
+              say(what + "? Bitte bestätigen Sie, Boss.");
+              ui.postDelayed(() -> { if (tok.equals(token)) cancel(); }, 60000);
+            }
+            void cancel() { pending = null; token = null; question = null; getSystemService(NotificationManager.class).cancel(2); changed(); }
+            void confirm(String tok, Activity a) {
+              if (tok == null || !tok.equals(token)) return;
+              Act act = pending; cancel();
+              try { act.run(a); } catch (Exception e) { say("Das ist fehlgeschlagen, Boss."); }
+            }
+            static Matcher match(String t, String re) { Matcher m = Pattern.compile("(?iu)^" + re + "[.!?]?$").matcher(t); return m.matches() ? m : null; }
+            void handle(String text) {
+              String t = text.trim(); if (t.isEmpty()) { say("Ja, Boss?"); return; }
+              log += "Sie: " + t + "\n\n"; changed(); Matcher m;
+              if (match(t, "(stopp?|abbrechen)") != null) { cancel(); voice.stop(); speaking = false; followUp = 0; }
+              else if ((m = match(t, "(?:rufe? )(.+?) an")) != null) call(m.group(1));
+              else if (match(t, "(wo bin ich|(mein )?standort)") != null) propose("Soll ich Ihren Standort abrufen", a -> locate());
+              else if ((m = match(t, "(?:öffne|starte) (.+)")) != null) app(m.group(1));
+              else if ((m = match(t, "(?:schreibe? )?(?:eine )?(sms|e-?mail)[ :,]+(.+?)")) != null) {
+                String body = m.group(2); boolean sms = m.group(1).equalsIgnoreCase("sms");
+                propose("Soll ich diesen Entwurf öffnen: " + body, a -> a.startActivity(new Intent(Intent.ACTION_SENDTO, Uri.parse((sms ? "smsto:?body=" : "mailto:?body=") + Uri.encode(body))).putExtra("sms_body", body)));
+              } else if ((m = match(t, "(?:suche|google) (?:nach )?(.+?)")) != null) {
+                String q = m.group(1);
+                propose("Soll ich nach " + q + " suchen", a -> a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))));
+              } else if ((m = match(t, "merke? dir[ :,]+(.+?)")) != null) { remember(this, m.group(1), 0); say("Notiert. Am Abend frage ich, ob ich es behalten soll."); }
+              else if ((m = match(t, "bestelle? (?:mir )?(.+?)")) != null) {
+                String item = m.group(1);
+                propose("Soll ich nach Angeboten für " + item + " suchen", a -> a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?tbm=shop&q=" + Uri.encode(item)))));
+              } else if (dated(t)) appointment(t, () -> ask(t));
+              else ask(t);
+            }
+            void call(String who) {
+              String name = who, number = who.matches("[+0-9 ]+") ? who : null;
+              if (number == null && checkSelfPermission("android.permission.READ_CONTACTS") == 0)
+                try (Cursor c = getContentResolver().query(Phone.CONTENT_URI, new String[]{Phone.DISPLAY_NAME, Phone.NUMBER}, Phone.DISPLAY_NAME + " LIKE ?", new String[]{"%" + who + "%"}, null)) {
+                  if (c != null && c.moveToFirst()) { name = c.getString(0); number = c.getString(1); }
+                }
+              if (number == null) { say("Ich finde keine Nummer für " + who + "."); return; }
+              String num = number;
+              propose("Soll ich " + name + " unter " + num + " anrufen", a -> a.startActivity(new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(num)))));
+            }
+            void app(String want) {
+              Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              for (ResolveInfo r : getPackageManager().queryIntentActivities(q, 0)) {
+                String label = r.loadLabel(getPackageManager()).toString();
+                if (label.replace(" ", "").equalsIgnoreCase(want.replace(" ", ""))) {
+                  Intent go = getPackageManager().getLaunchIntentForPackage(r.activityInfo.packageName);
+                  propose("Soll ich " + label + " öffnen", a -> a.startActivity(go)); return;
+                }
+              }
+              say("Diese App finde ich nicht, Boss.");
+            }
+            void locate() throws SecurityException {
+              LocationManager lm = getSystemService(LocationManager.class); Location best = null;
+              for (String p : lm.getProviders(true)) { Location l = lm.getLastKnownLocation(p); if (l != null && (best == null || l.getTime() > best.getTime())) best = l; }
+              if (best == null) { say("Kein Standort verfügbar."); return; }
+              Location at = best;
+              new Thread(() -> {
+                String r;
+                try { r = new Geocoder(this, Locale.GERMANY).getFromLocation(at.getLatitude(), at.getLongitude(), 1).get(0).getAddressLine(0); }
+                catch (Exception e) { r = at.getLatitude() + ", " + at.getLongitude(); }
+                String res = r; ui.post(() -> { if (me == this) say("Zuletzt waren Sie hier: " + res); });
+              }).start();
+            }
+            void ask(String t) {
+              if (thinking) { say("Einen Moment, Boss, ich bin noch bei der letzten Frage."); return; }
+              String key = getSharedPreferences("j", 0).getString("key", "");
+              if (key.isEmpty()) { say("Bitte tragen Sie den API-Schlüssel ein."); return; }
+              thinking = true;
+              try { history.put(turn("user", t)); while (history.length() > 11) { history.remove(0); history.remove(0); } } catch (JSONException e) {}
+              String body;
+              try { body = request("Du bist Jarvis. Antworte auf Deutsch, ruhig, kurz, mit trockenem britischem Butler-Humor. Sprich den Nutzer mit Boss an. Denke mit und schlage Nützliches vor. Kein Markdown. Behaupte nie, eine Aktion ausgeführt zu haben. Nennt der Nutzer eine dauerhafte Vorliebe oder Tatsache über sich, hänge als letzte Zeile MERKEN: gefolgt von der Tatsache an. Bekannt über ihn:\n" + prefs(this).getString("memory", "") + summary(this), history, true); }
+              catch (JSONException e) { thinking = false; return; }
+              new Thread(() -> {
+                String r;
+                try { r = gemini(key, body); } catch (Exception e) { r = "Keine Verbindung, Boss. " + e.getMessage(); }
+                String res = r;
+                ui.post(() -> {
+                  if (me != this) return; thinking = false; String out = res; int k = out.lastIndexOf("MERKEN:");
+                  if (k >= 0) { remember(this, out.substring(k + 7).trim(), 0); out = out.substring(0, k).trim(); }
+                  try { history.put(turn("model", out)); } catch (JSONException e) {} say(out.isEmpty() ? "Notiert." : out);
+                });
+              }).start();
+            }
+            static JSONObject turn(String role, String text) throws JSONException {
+              return new JSONObject().put("role", role).put("parts", new JSONArray().put(new JSONObject().put("text", text)));
+            }
+          }
+          EOF
+          cat > app/src/main/java/de/jarvis/app/MainActivity.java <<'EOF'
+          package de.jarvis.app;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            static final int GOLD = 0xFFD4AF37, CARD = 0xFF121212;
+            static boolean visible;
+            static final String[] PERMS = {"android.permission.RECORD_AUDIO", "android.permission.CALL_PHONE", "android.permission.READ_CONTACTS", "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION", "android.permission.POST_NOTIFICATIONS", "android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR"};
+            boolean off() { return JarvisService.prefs(this).getBoolean("offline", false); }
+            void toggle(LinearLayout root, String label, String key, java.util.function.Consumer<Boolean> then) {
+              Switch w = new Switch(this); w.setText(label); w.setTextColor(GOLD); w.setPadding(0, dp(6), 0, dp(6));
+              w.setChecked(JarvisService.prefs(this).getBoolean(key, false));
+              w.setOnCheckedChangeListener((v, on) -> { JarvisService.prefs(this).edit().putBoolean(key, on).commit(); then.accept(on); });
+              root.addView(w);
+              if (key.equals("always")) alwaysSwitch = w;
+            }
+            Switch alwaysSwitch;
+            void consent(boolean on) {
+              if (!on) return;
+              JarvisService.prefs(this).edit().putBoolean("always", false).commit();
+              new AlertDialog.Builder(this).setTitle("Immer mithören").setCancelable(false)
+                .setMessage("Nur einschalten, wenn alle Personen, die Jarvis hören kann, vorher zugestimmt haben. Fremde Gespräche ohne Einwilligung aufzunehmen kann strafbar sein. Erkannte Sprache verarbeitet der Spracherkennungsdienst des Handys; Sätze mit Terminen gehen an Google Gemini. Kommt jemand dazu, schalten Sie das Mithören aus.")
+                .setPositiveButton("Alle sind einverstanden", (d, w) -> JarvisService.prefs(this).edit().putBoolean("always", true).commit())
+                .setNegativeButton("Abbrechen", (d, w) -> alwaysSwitch.setChecked(false)).show();
+            }
+            void goOffline(boolean on) {
+              if (!on) { requestPermissions(PERMS, 1); return; }
+              stopService(new Intent(this, JarvisService.class));
+              if (android.os.Build.VERSION.SDK_INT >= 33) {
+                revokeSelfPermissionsOnKill(java.util.Arrays.asList(PERMS));
+                Toast.makeText(this, "Offline. Berechtigungen werden beim Schließen der App entzogen.", 1).show();
+              } else startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+              orb.postDelayed(this::refresh, 400);
+            }
+            void review() {
+              String info = JarvisService.summary(this);
+              new AlertDialog.Builder(this).setTitle("Tagesrückblick").setMessage(info.isEmpty() ? "Heute ist nichts gespeichert." : info)
+                .setPositiveButton("Speichern", (d, w) -> decide(true)).setNegativeButton("Löschen", (d, w) -> decide(false)).setNeutralButton("Später", null).show();
+            }
+            void decide(boolean keep) {
+              try { JarvisService.review(this, keep); } catch (Exception e) { Toast.makeText(this, "Kalenderzugriff fehlgeschlagen", 1).show(); }
+            }
+            TextView orb, chat, ask; LinearLayout confirm; ScrollView scroll; String tok;
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().setStatusBarColor(0xFF000000); getWindow().setNavigationBarColor(0xFF000000);
+              LinearLayout root = box(); root.setBackgroundColor(0xFF000000); root.setPadding(dp(20), dp(16), dp(20), dp(16));
+              TextView title = text("J A R V I S", 26, GOLD); title.setGravity(Gravity.CENTER); title.setTypeface(Typeface.create("sans-serif-light", 0));
+              root.addView(title);
+              orb = text("", 15, GOLD); orb.setGravity(Gravity.CENTER);
+              GradientDrawable ring = shape(CARD, 90); ring.setStroke(dp(3), GOLD); orb.setBackground(ring);
+              LinearLayout.LayoutParams o = new LinearLayout.LayoutParams(dp(110), dp(110)); o.gravity = Gravity.CENTER; o.setMargins(0, dp(8), 0, dp(8));
+              root.addView(orb, o);
+              orb.setOnClickListener(v -> { if (JarvisService.me == null) start(null); else stopService(new Intent(this, JarvisService.class)); orb.postDelayed(this::refresh, 400); });
+              chat = text("", 15, 0xFFEEEEEE); scroll = new ScrollView(this); scroll.setBackground(shape(CARD, 20)); chat.setPadding(dp(16), dp(16), dp(16), dp(16)); scroll.addView(chat);
+              root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+              confirm = box(); ask = text("", 16, GOLD); confirm.addView(ask);
+              confirm.addView(button("Bestätigen", true, () -> { if (JarvisService.me != null) JarvisService.me.confirm(tok, this); }));
+              confirm.addView(button("Abbrechen", false, () -> { if (JarvisService.me != null) JarvisService.me.cancel(); }));
+              root.addView(confirm);
+              EditText in = new EditText(this); in.setHint("Nachricht an Jarvis"); in.setTextColor(-1); in.setHintTextColor(0xFF777777); in.setSingleLine();
+              root.addView(in);
+              root.addView(button("Senden", true, () -> { start(in.getText().toString()); in.setText(""); }));
+              toggle(root, "Immer mithören (auch bei Bildschirm aus)", "always", this::consent);
+              toggle(root, "Offline: vom Netz, alle Rechte aus", "offline", this::goOffline);
+              LinearLayout row = new LinearLayout(this); root.addView(row);
+              add(row, button("Rückblick", false, this::review));
+              add(row, button("Schlüssel", false, () -> {
+                EditText k = new EditText(this); k.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                new AlertDialog.Builder(this).setTitle("Gemini-API-Schlüssel").setView(k)
+                  .setPositiveButton("Speichern", (d, w) -> getSharedPreferences("j", 0).edit().putString("key", k.getText().toString().trim()).apply()).show();
+              }));
+              TextView kill = button("NOT-AUS", false, () -> new AlertDialog.Builder(this).setMessage("Jarvis stoppen, Daten löschen und deinstallieren?")
+                .setPositiveButton("Ja", (d, w) -> {
+                  stopService(new Intent(this, JarvisService.class)); getSharedPreferences("j", 0).edit().clear().commit(); JarvisService.log = "";
+                  startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + getPackageName()))); refresh();
+                }).setNegativeButton("Nein", null).show());
+              kill.setBackground(shape(0xFFB00020, 14)); kill.setTextColor(-1); add(row, kill);
+              setContentView(root);
+              if (!off()) requestPermissions(PERMS, 1);
+              onNewIntent(getIntent());
+            }
+            @Override protected void onNewIntent(Intent i) {
+              super.onNewIntent(i); String t = i.getStringExtra("token");
+              if (i.getBooleanExtra("review", false)) review();
+              if (t != null && JarvisService.me != null) orb.postDelayed(() -> { if (JarvisService.me != null) JarvisService.me.confirm(t, this); }, 300);
+            }
+            @Override protected void onResume() { super.onResume(); visible = true; JarvisService.onChange = this::refresh; refresh(); }
+            @Override protected void onPause() { visible = false; super.onPause(); }
+            @Override protected void onDestroy() { JarvisService.onChange = null; super.onDestroy(); }
+            void start(String t) {
+              if (off()) { Toast.makeText(this, "Jarvis ist offline", 0).show(); return; }
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) { Toast.makeText(this, "Bitte Mikrofon erlauben", 1).show(); return; }
+              Intent i = new Intent(this, JarvisService.class); if (t != null) i.putExtra("text", t);
+              startForegroundService(i); orb.postDelayed(this::refresh, 400);
+            }
+            void refresh() {
+              JarvisService s = JarvisService.me;
+              orb.setText(s == null ? "AKTIVIEREN" : "ONLINE\nantippen = aus");
+              chat.setText(JarvisService.log); scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+              tok = s == null ? null : s.token; confirm.setVisibility(tok == null ? View.GONE : View.VISIBLE);
+              if (tok != null) ask.setText(s.question);
+            }
+            void add(LinearLayout row, TextView t) {
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1); p.topMargin = dp(8); p.leftMargin = dp(3); p.rightMargin = dp(3); row.addView(t, p);
+            }
+            int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+            LinearLayout box() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+            TextView text(String s, int size, int color) { TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(color); return t; }
+            GradientDrawable shape(int color, int r) { GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(r)); return g; }
+            TextView button(String label, boolean gold, Runnable r) {
+              TextView t = text(label, 15, gold ? 0xFF000000 : GOLD); t.setGravity(Gravity.CENTER); t.setPadding(0, dp(8), 0, dp(8));
+              GradientDrawable g = shape(gold ? GOLD : CARD, 14); g.setStroke(dp(1), GOLD); t.setBackground(g);
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.topMargin = dp(8); t.setLayoutParams(p);
+              t.setOnClickListener(v -> r.run()); return t;
+            }
+          }
+          EOF
+      - name: APK bauen
+        run: gradle assembleDebug --no-daemon
+      - name: APK veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+          gh release create "v$GITHUB_RUN_NUMBER" Jarvis.apk --repo "$GITHUB_REPOSITORY" --title "Jarvis $GITHUB_RUN_NUMBER" --notes "Android-App"
