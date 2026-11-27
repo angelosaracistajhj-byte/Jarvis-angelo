@@ -157,7 +157,7 @@ jobs:
               return o.toString();
             }
             static String gemini(String key, String body) throws Exception {
-              HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent").openConnection();
+              HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent").openConnection();
               c.setConnectTimeout(15000); c.setReadTimeout(30000); c.setDoOutput(true);
               c.setRequestProperty("Content-Type", "application/json"); c.setRequestProperty("x-goog-api-key", key);
               c.getOutputStream().write(body.getBytes("UTF-8"));
