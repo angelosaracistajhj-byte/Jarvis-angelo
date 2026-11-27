@@ -337,7 +337,7 @@ jobs:
               thinking = true;
               try { history.put(turn("user", t)); while (history.length() > 11) { history.remove(0); history.remove(0); } } catch (JSONException e) {}
               String body;
-              try { body = request("Du bist Jarvis. Antworte auf Deutsch, ruhig, kurz, mit trockenem britischem Butler-Humor. Sprich den Nutzer mit Boss an. Denke mit und schlage Nützliches vor. Kein Markdown. Behaupte nie, eine Aktion ausgeführt zu haben. Nennt der Nutzer eine dauerhafte Vorliebe oder Tatsache über sich, hänge als letzte Zeile MERKEN: gefolgt von der Tatsache an. Bekannt über ihn:\n" + prefs(this).getString("memory", "") + summary(this), history, true); }
+              try { body = request("Du bist Jarvis. A ntworte auf Deutsch, ruhig, kurz, mit trockenem britischem Butler-Humor . Sprich den Nutzer mit Boss an. Denke mit und schlage Nützliches vor. Kein Markdown. Behaupte nie, eine Aktion ausgeführt zu haben. Nennt der Nutzer eine dauerhafte Vorliebe oder Tatsache über sich, hänge als letzte Zeile MERKEN: gefolgt von der Tatsache an. Bekannt über ihn:\n" + prefs(this).getString("memory", "") + summary(this), history, false); } 
               catch (JSONException e) { thinking = false; return; }
               new Thread(() -> {
                 String r;
